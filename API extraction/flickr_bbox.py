@@ -3,40 +3,53 @@
 Fetch Flickr photos and optional place details within a bounding box.
 
 Usage:
-  python flickr_bbox.py --bbox "-122.45,37.70,-122.35,37.80" --pages 2 --per-page 200 --output flickr.json
-Environment:
-  FLICKR_API_KEY must be set.
+  python flickr_bbox.py
+Configuration:
+  Adjust the constants below (BBOX, TAGS, MAX_PAGES, PER_PAGE, PLACE_DETAILS, OUTPUT_PATH, GEOJSON_PATH).
+Environment (optional):
+  FLICKR_API_KEY may be set; the script falls back to the built-in default if absent.
 """
 from __future__ import annotations
 
-import argparse
 import json
 import os
 import sys
 from pathlib import Path
-from typing import Dict, Iterable, List, Tuple
+from typing import Dict, Iterable, List, Optional, Tuple
 
 import requests
 
+DEFAULT_FLICKR_API_KEY = "cab6ad6bf92c5a08a619e9e6a1a12b57"
 FLICKR_ENDPOINT = "https://api.flickr.com/services/rest/"
 OUTPUT_DIR = Path(__file__).resolve().parent / "output"
 
+# Script configuration (edit as needed)
+BBOX: Tuple[float, float, float, float] = (8.11, 46.92, 8.51, 47.18)  # ~15 km around Lucerne, Switzerland
+TAGS: List[str] | str = []  # e.g. ["map", "historic"] or "map,historic"
+MAX_PAGES: Optional[int] = None  # None = fetch all pages available
+PER_PAGE = 500
+PLACE_DETAILS = True
+OUTPUT_PATH = OUTPUT_DIR / "flickr.json"
+GEOJSON_PATH = OUTPUT_DIR / "flickr.geojson"
 
-def parse_bbox(raw: str) -> Tuple[float, float, float, float]:
-    parts = raw.split(",")
-    if len(parts) != 4:
-        raise argparse.ArgumentTypeError("bbox must be min_lon,min_lat,max_lon,max_lat")
-    try:
-        min_lon, min_lat, max_lon, max_lat = [float(x) for x in parts]
-    except ValueError as exc:
-        raise argparse.ArgumentTypeError("bbox must be numeric") from exc
+
+def validate_bbox(bbox: Tuple[float, float, float, float]) -> Tuple[float, float, float, float]:
+    min_lon, min_lat, max_lon, max_lat = bbox
     if not (-180 <= min_lon <= 180 and -180 <= max_lon <= 180):
-        raise argparse.ArgumentTypeError("longitude must be between -180 and 180")
+        raise ValueError("longitude must be between -180 and 180")
     if not (-90 <= min_lat <= 90 and -90 <= max_lat <= 90):
-        raise argparse.ArgumentTypeError("latitude must be between -90 and 90")
+        raise ValueError("latitude must be between -90 and 90")
     if min_lon >= max_lon or min_lat >= max_lat:
-        raise argparse.ArgumentTypeError("bbox must be ordered as min_lon,min_lat,max_lon,max_lat")
-    return min_lon, min_lat, max_lon, max_lat
+        raise ValueError("bbox must be ordered as min_lon,min_lat,max_lon,max_lat")
+    return bbox
+
+
+def normalize_tags(raw_tags: List[str] | str) -> List[str]:
+    if isinstance(raw_tags, str):
+        parts = raw_tags.split(",")
+    else:
+        parts = list(raw_tags)
+    return [t.strip() for t in parts if t and t.strip()]
 
 
 def choose_url(photo: Dict[str, str]) -> str | None:
@@ -105,7 +118,7 @@ def fetch_photos(
     api_key: str,
     bbox: Tuple[float, float, float, float],
     tags: List[str],
-    max_pages: int,
+    max_pages: Optional[int],
     per_page: int,
     place_details: bool,
 ) -> Dict[str, object]:
@@ -130,7 +143,8 @@ def fetch_photos(
     if tags:
         base_params["tags"] = ",".join(tags)
 
-    for page in range(1, max_pages + 1):
+    page = 1
+    while True:
         params = dict(base_params, page=page)
         resp = requests.get(FLICKR_ENDPOINT, params=params, timeout=30)
         resp.raise_for_status()
@@ -140,16 +154,28 @@ def fetch_photos(
             raise RuntimeError(message)
         page_info = payload.get("photos", {})
         batch = page_info.get("photo", [])
+        batch_count = len(batch)
+        total_pages = page_info.get("pages")
+        total_so_far = len(photos) + batch_count
+        print(
+            f"Fetched page {page}/{total_pages or '?'}: +{batch_count} photos (total {total_so_far})",
+            flush=True,
+        )
         for photo in batch:
             photos.append(normalize_photo(photo))
+        if max_pages is not None and page >= max_pages:
+            break
         if page >= page_info.get("pages", 0) or not batch:
             break
+        page += 1
 
     places: Dict[str, Dict[str, object]] = {}
     if place_details:
         place_ids = {p["place_id"] for p in photos if p.get("place_id")}
         if place_ids:
+            print(f"Resolving place details for {len(place_ids)} unique place_ids...", flush=True)
             places = fetch_places(api_key, place_ids)
+            print(f"Resolved {len(places)} places.", flush=True)
 
     return {"bbox": bbox, "count": len(photos), "photos": photos, "places": places}
 
@@ -177,71 +203,44 @@ def to_geojson(photos: List[Dict[str, object]], bbox: Tuple[float, float, float,
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Pull Flickr photos within a bounding box.")
-    parser.add_argument("--bbox", required=True, type=parse_bbox, help="min_lon,min_lat,max_lon,max_lat")
-    parser.add_argument(
-        "--tags",
-        default="",
-        help="Comma-separated tags to filter photos. If omitted, no tag filter is applied.",
-    )
-    parser.add_argument("--pages", type=int, default=1, help="Maximum pages to fetch (default: 1).")
-    parser.add_argument(
-        "--per-page",
-        type=int,
-        default=250,
-        help="Photos per page (1-500, default: 250).",
-    )
-    parser.add_argument(
-        "--place-details",
-        action="store_true",
-        help="Resolve Flickr place metadata for unique place_ids.",
-    )
-    parser.add_argument(
-        "--output",
-        type=Path,
-        default=OUTPUT_DIR / "flickr.json",
-        help="Path to write JSON output (default: output/flickr.json).",
-    )
-    parser.add_argument(
-        "--geojson",
-        type=Path,
-        default=OUTPUT_DIR / "flickr.geojson",
-        help="Path to write GeoJSON point layer (default: output/flickr.geojson).",
-    )
-
-    args = parser.parse_args()
-    api_key = os.getenv("FLICKR_API_KEY")
+    api_key = os.getenv("FLICKR_API_KEY") or DEFAULT_FLICKR_API_KEY
     if not api_key:
         sys.exit("FLICKR_API_KEY environment variable is required.")
-    if args.per_page < 1 or args.per_page > 500:
+    if PER_PAGE < 1 or PER_PAGE > 500:
         sys.exit("per-page must be between 1 and 500")
-    tag_list = [t.strip() for t in args.tags.split(",") if t.strip()]
+    bbox = validate_bbox(BBOX)
+    tag_list = normalize_tags(TAGS)
+    print(
+        f"Fetching Flickr photos for bbox {bbox} with tags {tag_list or 'none'} "
+        f"(per_page={PER_PAGE}, max_pages={MAX_PAGES or 'all'})",
+        flush=True,
+    )
 
     OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
-    if args.output:
-        args.output.parent.mkdir(parents=True, exist_ok=True)
-    if args.geojson:
-        args.geojson.parent.mkdir(parents=True, exist_ok=True)
+    if OUTPUT_PATH:
+        OUTPUT_PATH.parent.mkdir(parents=True, exist_ok=True)
+    if GEOJSON_PATH:
+        GEOJSON_PATH.parent.mkdir(parents=True, exist_ok=True)
 
     result = fetch_photos(
         api_key=api_key,
-        bbox=args.bbox,
+        bbox=bbox,
         tags=tag_list,
-        max_pages=args.pages,
-        per_page=args.per_page,
-        place_details=args.place_details,
+        max_pages=MAX_PAGES,
+        per_page=PER_PAGE,
+        place_details=PLACE_DETAILS,
     )
 
-    if args.geojson:
-        geojson = to_geojson(result["photos"], bbox=args.bbox)
-        with open(args.geojson, "w", encoding="utf-8") as fh:
+    if GEOJSON_PATH:
+        geojson = to_geojson(result["photos"], bbox=bbox)
+        with open(GEOJSON_PATH, "w", encoding="utf-8") as fh:
             json.dump(geojson, fh, indent=2)
-        print(f"Wrote {len(geojson['features'])} features to {args.geojson}")
+        print(f"Wrote {len(geojson['features'])} features to {GEOJSON_PATH}")
 
-    if args.output:
-        with open(args.output, "w", encoding="utf-8") as fh:
+    if OUTPUT_PATH:
+        with open(OUTPUT_PATH, "w", encoding="utf-8") as fh:
             json.dump(result, fh, indent=2)
-        print(f"Wrote {len(result['photos'])} photos to {args.output}")
+        print(f"Wrote {len(result['photos'])} photos to {OUTPUT_PATH}")
 
 
 if __name__ == "__main__":
