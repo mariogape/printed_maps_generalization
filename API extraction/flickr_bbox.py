@@ -7,30 +7,51 @@ Usage:
 Configuration:
   Adjust the constants below (BBOX, TAGS, MAX_PAGES, PER_PAGE, PLACE_DETAILS, OUTPUT_PATH, GEOJSON_PATH).
 Environment (optional):
-  FLICKR_API_KEY may be set; the script falls back to the built-in default if absent.
+  FLICKR_API_KEY may be set; the script also looks for flickr_api_key in secrets.json.
 """
 from __future__ import annotations
 
 import json
 import os
 import sys
+from datetime import datetime
 from pathlib import Path
 from typing import Dict, Iterable, List, Optional, Tuple
 
 import requests
 
-DEFAULT_FLICKR_API_KEY = "cab6ad6bf92c5a08a619e9e6a1a12b57"
 FLICKR_ENDPOINT = "https://api.flickr.com/services/rest/"
 OUTPUT_DIR = Path(__file__).resolve().parent / "output"
+SECRETS_FILE = Path(__file__).resolve().parent / "secrets.json"
+RUN_TIMESTAMP = datetime.now().strftime("%Y%m%d_%H%M%S")
 
 # Script configuration (edit as needed)
-BBOX: Tuple[float, float, float, float] = (8.11, 46.92, 8.51, 47.18)  # ~15 km around Lucerne, Switzerland
+BBOX: Tuple[float, float, float, float] = (
+    7.82,
+    46.72,
+    8.80,
+    47.38,
+)  # Lucerne-area bbox (slightly reduced)
 TAGS: List[str] | str = []  # e.g. ["map", "historic"] or "map,historic"
 MAX_PAGES: Optional[int] = None  # None = fetch all pages available
 PER_PAGE = 500
 PLACE_DETAILS = True
-OUTPUT_PATH = OUTPUT_DIR / "flickr.json"
-GEOJSON_PATH = OUTPUT_DIR / "flickr.geojson"
+OUTPUT_PATH = OUTPUT_DIR / f"flickr_{RUN_TIMESTAMP}.json"
+GEOJSON_PATH = OUTPUT_DIR / f"flickr_{RUN_TIMESTAMP}.geojson"
+
+
+def load_secret(name: str) -> Optional[str]:
+    if not SECRETS_FILE.exists():
+        return None
+    try:
+        with open(SECRETS_FILE, "r", encoding="utf-8") as fh:
+            data = json.load(fh)
+        value = data.get(name)
+        if isinstance(value, str):
+            return value.strip()
+    except json.JSONDecodeError:
+        print(f"Warning: could not parse {SECRETS_FILE}", file=sys.stderr)
+    return None
 
 
 def validate_bbox(bbox: Tuple[float, float, float, float]) -> Tuple[float, float, float, float]:
@@ -143,6 +164,8 @@ def fetch_photos(
     if tags:
         base_params["tags"] = ",".join(tags)
 
+    total_pages_reported: Optional[int] = None
+    max_pages_seen = 0
     page = 1
     while True:
         params = dict(base_params, page=page)
@@ -155,17 +178,29 @@ def fetch_photos(
         page_info = payload.get("photos", {})
         batch = page_info.get("photo", [])
         batch_count = len(batch)
-        total_pages = page_info.get("pages")
+        pages_value = page_info.get("pages")
+        if total_pages_reported is None and pages_value is not None:
+            total_pages_reported = pages_value
+        if pages_value is not None:
+            max_pages_seen = max(max_pages_seen, pages_value)
+        display_pages = max(
+            max_pages_seen or 0,
+            total_pages_reported or 0,
+            pages_value or 0,
+        ) or None
         total_so_far = len(photos) + batch_count
         print(
-            f"Fetched page {page}/{total_pages or '?'}: +{batch_count} photos (total {total_so_far})",
+            f"Fetched page {page}/{display_pages or '?'}: +{batch_count} photos (total {total_so_far})",
             flush=True,
         )
         for photo in batch:
             photos.append(normalize_photo(photo))
         if max_pages is not None and page >= max_pages:
             break
-        if page >= page_info.get("pages", 0) or not batch:
+        target_pages = max_pages_seen or (page_info.get("pages") or 0)
+        if target_pages and page >= target_pages:
+            break
+        if not batch:
             break
         page += 1
 
@@ -203,9 +238,11 @@ def to_geojson(photos: List[Dict[str, object]], bbox: Tuple[float, float, float,
 
 
 def main() -> None:
-    api_key = os.getenv("FLICKR_API_KEY") or DEFAULT_FLICKR_API_KEY
+    api_key = os.getenv("FLICKR_API_KEY") or load_secret("flickr_api_key")
     if not api_key:
-        sys.exit("FLICKR_API_KEY environment variable is required.")
+        sys.exit(
+            "FLICKR_API_KEY environment variable or flickr_api_key in secrets.json is required."
+        )
     if PER_PAGE < 1 or PER_PAGE > 500:
         sys.exit("per-page must be between 1 and 500")
     bbox = validate_bbox(BBOX)

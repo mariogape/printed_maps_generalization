@@ -3,8 +3,8 @@
 Fetch Wikimedia Commons files with coordinates inside a bounding box.
 
 Usage:
-  python wikimedia_commons_bbox.py --limit 100 --output commons.json
-  # Uses default bbox ~15 km around Lucerne. Override with --bbox if needed.
+  python wikimedia_commons_bbox.py --limit 100
+  # Uses default bbox aligned with the Flickr script (Lucerne area, slightly reduced). Override with --bbox if needed.
   python wikimedia_commons_bbox.py --bbox "8.11,46.92,8.51,47.18" --limit 100
 """
 from __future__ import annotations
@@ -13,19 +13,22 @@ import argparse
 import json
 import sys
 import time
+from datetime import datetime
 from pathlib import Path
 from typing import Dict, Iterable, List, Optional, Tuple
 
 import requests
 
 COMMONS_API = "https://commons.wikimedia.org/w/api.php"
-BBOX = (8.11, 46.92, 8.51, 47.18)  # ~15 km around Lucerne
+BBOX = (7.82, 46.72, 8.80, 47.38)  # Align with current Flickr bbox (slightly reduced Lucerne bbox)
 DEFAULT_USER_AGENT = "commons-bbox-script/0.1 (https://github.com/printed_maps_generalization)"
-MAX_TILE_DEG = 0.1  # tile width/height in degrees to avoid "Bounding box is too big" errors
-MIN_TILE_DEG = 0.01  # smallest tile size before giving up on a "toobig" tile
+DEFAULT_LIMIT = 0  # 0 = no cap; fetch everything inside the bbox by default
+MAX_TILE_DEG = 0.04  # starting tile width/height in degrees; can be overridden via CLI
+MIN_TILE_DEG = 0.005  # smallest tile size before giving up on a "toobig" tile (smaller to reduce truncation)
 MAX_RETRIES = 3
 RETRY_DELAY = 2.0
 OUTPUT_DIR = Path(__file__).resolve().parent / "output"
+RUN_TIMESTAMP = datetime.now().strftime("%Y%m%d_%H%M%S")
 GGS_REQUEST_LIMIT = 500  # per-request cap (API will clamp to 50 for non-bot users)
 
 
@@ -61,8 +64,15 @@ def normalize_page(page: Dict[str, object]) -> Dict[str, object]:
     coord = coords[0] if coords else {}
     imageinfo = page.get("imageinfo", [{}])
     info = imageinfo[0] if imageinfo else {}
-    extmetadata = info.get("extmetadata") or {}
+    extmetadata_raw = info.get("extmetadata") or {}
+    extmetadata = simplify_extmetadata(extmetadata_raw)
     categories = [cat.get("title") for cat in page.get("categories", []) if cat.get("title")]
+    datetaken = (
+        extmetadata.get("DateTimeOriginal")
+        or extmetadata.get("DateTime")
+        or extmetadata.get("DateTimeDigitized")
+        or info.get("timestamp")
+    )
     return {
         "pageid": page.get("pageid"),
         "title": page.get("title"),
@@ -71,6 +81,7 @@ def normalize_page(page: Dict[str, object]) -> Dict[str, object]:
         "dim": coord.get("dim"),
         "globe": coord.get("globe"),
         "categories": categories,
+        "datetaken": datetaken,
         "image": {
             "url": info.get("url"),
             "descriptionurl": info.get("descriptionurl"),
@@ -78,7 +89,7 @@ def normalize_page(page: Dict[str, object]) -> Dict[str, object]:
             "timestamp": info.get("timestamp"),
             "user": info.get("user"),
         },
-        "extmetadata": simplify_extmetadata(extmetadata),
+        "extmetadata": extmetadata,
     }
 
 
@@ -136,7 +147,7 @@ def fetch_tile(
     bbox: Tuple[float, float, float, float],
     limit: Optional[int],
     user_agent: str,
-) -> List[Dict[str, object]]:
+) -> Tuple[List[Dict[str, object]], bool]:
     min_lon, min_lat, max_lon, max_lat = bbox
     ggsbbox = f"{max_lat}|{min_lon}|{min_lat}|{max_lon}"
     params = {
@@ -154,29 +165,56 @@ def fetch_tile(
     }
     collected: List[Dict[str, object]] = []
     cont: Dict[str, str] = {}
+    saw_continue = False
+    truncated = False
 
     while limit is None or len(collected) < limit:
         batch_params = dict(params, **cont)
         if limit is not None:
             batch_params["ggslimit"] = min(GGS_REQUEST_LIMIT, limit - len(collected))
+        data: Optional[Dict[str, object]] = None
         for attempt in range(MAX_RETRIES):
-            resp = requests.get(
-                COMMONS_API,
-                params=batch_params,
-                timeout=30,
-                headers={"User-Agent": user_agent},
-            )
-            resp.raise_for_status()
-            data = resp.json()
+            try:
+                resp = requests.get(
+                    COMMONS_API,
+                    params=batch_params,
+                    timeout=30,
+                    headers={"User-Agent": user_agent},
+                )
+                resp.raise_for_status()
+                data = resp.json()
+            except requests.exceptions.ReadTimeout:
+                if attempt < MAX_RETRIES - 1:
+                    print(
+                        f"Read timeout on tile {bbox}, attempt {attempt + 1}/{MAX_RETRIES}; retrying...",
+                        flush=True,
+                    )
+                    time.sleep(RETRY_DELAY * (attempt + 1))
+                    continue
+                raise
+
             if "error" in data:
                 code = data["error"].get("code")
                 if code == "toobig":
                     raise ValueError("bbox tile too big for Commons API")
-                if code == "cirrussearch-too-busy-error" and attempt < MAX_RETRIES - 1:
-                    time.sleep(RETRY_DELAY * (attempt + 1))
-                    continue
+                if code in {"cirrussearch-too-busy-error", "cirrussearch-backend-error"}:
+                    if attempt < MAX_RETRIES - 1:
+                        print(
+                            f"API backend busy for tile {bbox} ({code}), attempt {attempt + 1}/{MAX_RETRIES}; retrying...",
+                            flush=True,
+                        )
+                        time.sleep(RETRY_DELAY * (attempt + 1))
+                        continue
+                    print(
+                        f"API backend still failing for tile {bbox} ({code}); subdividing...",
+                        flush=True,
+                    )
+                    raise ValueError("backend busy, retry smaller tile")
                 raise RuntimeError(data["error"])
             break
+
+        if data is None:
+            raise RuntimeError(f"Failed to fetch tile {bbox} after {MAX_RETRIES} attempts")
         pages = data.get("query", {}).get("pages", {})
         for page in pages.values():
             collected.append(normalize_page(page))
@@ -184,19 +222,35 @@ def fetch_tile(
                 break
         if "continue" not in data:
             break
+        saw_continue = True
         cont = data["continue"]
 
-    return collected
+    # If we hit the per-request cap without any continuation token, assume truncation and force subdivision.
+    if (
+        limit is None
+        and not saw_continue
+        and len(collected) >= GGS_REQUEST_LIMIT
+        and (max_lon - min_lon) > MIN_TILE_DEG
+        and (max_lat - min_lat) > MIN_TILE_DEG
+    ):
+        print(
+            f"Tile likely truncated at {GGS_REQUEST_LIMIT} results; subdividing {bbox}",
+            flush=True,
+        )
+        truncated = True
+
+    return collected, truncated
 
 
 def fetch_commons(
     bbox: Tuple[float, float, float, float],
     limit: Optional[int],
     user_agent: str,
+    max_tile_deg: float,
 ) -> Dict[str, object]:
     collected: List[Dict[str, object]] = []
     seen_pageids: set[int] = set()
-    tiles = tile_bbox(bbox, MAX_TILE_DEG)
+    tiles = tile_bbox(bbox, max_tile_deg)
     stack: List[Tuple[float, float, float, float]] = list(tiles)
 
     while stack and (limit is None or len(collected) < limit):
@@ -204,7 +258,7 @@ def fetch_commons(
         remaining: Optional[int] = None if limit is None else limit - len(collected)
         before_tile = len(collected)
         try:
-            batch = fetch_tile(tile, remaining, user_agent=user_agent)
+            batch, truncated = fetch_tile(tile, remaining, user_agent=user_agent)
         except ValueError:
             # Tile still too big; subdivide until below MIN_TILE_DEG or success.
             min_lon, min_lat, max_lon, max_lat = tile
@@ -216,6 +270,17 @@ def fetch_commons(
                 continue
             stack.extend(subdivide_tile(tile))
             continue
+
+        if truncated:
+            min_lon, min_lat, max_lon, max_lat = tile
+            if (max_lon - min_lon) <= MIN_TILE_DEG and (max_lat - min_lat) <= MIN_TILE_DEG:
+                print(
+                    f"Tile likely truncated at cap and already at min size; keeping {len(batch)} results (tile={tile})",
+                    flush=True,
+                )
+            else:
+                stack.extend(subdivide_tile(tile))
+                continue
 
         for page in batch:
             pid = page.get("pageid")
@@ -243,13 +308,13 @@ def main() -> None:
         "--bbox",
         type=parse_bbox,
         default=BBOX,
-        help="min_lon,min_lat,max_lon,max_lat (default: ~15 km around Lucerne)",
+        help="min_lon,min_lat,max_lon,max_lat (default: matches Flickr bbox around Lucerne)",
     )
     parser.add_argument(
         "--limit",
         type=int,
-        default=0,
-        help="Max number of files to return (0 = no limit; default: 0).",
+        default=DEFAULT_LIMIT,
+        help=f"Max number of files to return (0 = no limit; default: {DEFAULT_LIMIT} = fetch all).",
     )
     parser.add_argument(
         "--user-agent",
@@ -257,21 +322,32 @@ def main() -> None:
         help="Custom User-Agent header for the request (default set).",
     )
     parser.add_argument(
+        "--max-tile-deg",
+        type=float,
+        default=MAX_TILE_DEG,
+        help=(
+            "Starting tile size in degrees; smaller values start with finer tiles to avoid 500-result caps "
+            f"(default: {MAX_TILE_DEG})."
+        ),
+    )
+    parser.add_argument(
         "--output",
         type=Path,
-        default=OUTPUT_DIR / "commons.json",
-        help="Path to write JSON output (default: output/commons.json).",
+        default=OUTPUT_DIR / f"commons_{RUN_TIMESTAMP}.json",
+        help="Path to write JSON output (default: output/commons_<timestamp>.json).",
     )
     parser.add_argument(
         "--geojson",
         type=Path,
-        default=OUTPUT_DIR / "commons.geojson",
-        help="Path to write GeoJSON point layer (default: output/commons.geojson).",
+        default=OUTPUT_DIR / f"commons_{RUN_TIMESTAMP}.geojson",
+        help="Path to write GeoJSON point layer (default: output/commons_<timestamp>.geojson).",
     )
 
     args = parser.parse_args()
     if args.limit < 0:
         sys.exit("limit must be >= 0")
+    if args.max_tile_deg <= 0:
+        sys.exit("max-tile-deg must be > 0")
 
     OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
     if args.output:
@@ -280,7 +356,12 @@ def main() -> None:
         args.geojson.parent.mkdir(parents=True, exist_ok=True)
 
     limit_val: Optional[int] = None if args.limit == 0 else args.limit
-    result = fetch_commons(bbox=args.bbox, limit=limit_val, user_agent=args.user_agent)
+    result = fetch_commons(
+        bbox=args.bbox,
+        limit=limit_val,
+        user_agent=args.user_agent,
+        max_tile_deg=args.max_tile_deg,
+    )
 
     if args.geojson:
         geojson = to_geojson(result["files"], bbox=args.bbox)
