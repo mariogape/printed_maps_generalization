@@ -1,95 +1,124 @@
 # API extraction scripts
 
-Utilities to pull geotagged photos and metadata within a bounding box.
-Outputs are written to the `output/` folder in this directory (gitignored).
+Utilities to pull geotagged photos/places within a bounding box. Everything is plug-and-play with sensible defaults; outputs go to `output/` (gitignored).
 
-## Setup
+## Prerequisites & setup
+- Python 3.10+ recommended.
+- Install deps:
+  ```
+  pip install -r requirements.txt
+  ```
+- Working directory: `API extraction/`.
 
-```
-pip install -r requirements.txt
-```
-
-## Secrets
-
-Create a `secrets.json` file in this folder (gitignored) with your keys:
+## Secrets (API keys/tokens)
+Store keys in `API extraction/secrets.json` (gitignored). Example schema:
 ```
 {
   "flickr_api_key": "YOUR_FLICKR_KEY",
   "foursquare_api_key": "YOUR_FOURSQUARE_KEY",
+  "google_places_api_key": "YOUR_GOOGLE_PLACES_KEY",
   "fsq_access_token": "YOUR_FSQ_DATASET_ACCESS_TOKEN"
 }
 ```
-Each script checks flags first, then environment variables, then `secrets.json`.
+Key lookup order per script: CLI flag (if supported) → env var → `secrets.json`. Keep real keys out of commits.
 
-## Flickr
+Where to get keys:
+- Flickr: https://www.flickr.com/services/api/misc.api_keys.html
+- Google Places API (Nearby Search): enable Places API + billing in Google Cloud, create an API key.
+- Foursquare Places (self-serve Places API v3): https://location.foursquare.com/developer/ (not used by scripts here, but key field kept).
+- Foursquare OS Places (Iceberg token): from your Foursquare Data/OS Places access (FSQ_ACCESS_TOKEN).
 
+## Script overview
+- `flickr_bbox.py`: Flickr photo search within a bbox; optional place metadata; writes JSON + GeoJSON.
+- `wikimedia_commons_bbox.py`: Wikimedia Commons files in a bbox with auto-tiling; writes JSON + GeoJSON.
+- `foursquare_places_bbox.py`: Foursquare OS Places via DuckDB/Iceberg; writes CSV.
+- `google_places_api.py`: Google Places Nearby Search; single point or bbox grid with paging, dedupe, popularity sort; writes CSV.
+
+---
+
+## Flickr (`flickr_bbox.py`)
+How it works: calls `flickr.photos.search` over a bbox, paginates until limit, optionally fetches place details, normalizes to JSON and GeoJSON.
+
+Run (default Lucerne bbox, outputs timestamped):
 ```
-export FLICKR_API_KEY=YOUR_KEY
-python flickr_bbox.py --bbox "-122.45,37.70,-122.35,37.80" --pages 2 --per-page 200
-# Writes: output/flickr.json and output/flickr.geojson (override with --output/--geojson)
+export FLICKR_API_KEY=YOUR_KEY   # or set in secrets.json
+python flickr_bbox.py
 ```
-
-Flags:
-- `--bbox` min_lon,min_lat,max_lon,max_lat
-- `--tags` comma-separated Flickr tags to filter
-- `--pages` number of result pages to pull (default 1)
+Common flags:
+- `--bbox` min_lon,min_lat,max_lon,max_lat (default Lucerne)
+- `--tags` comma-separated tags to filter
+- `--pages` max pages (default all)
 - `--per-page` photos per page (default 250)
-- `--place-details` also resolve Flickr place metadata
-- `--geojson` path to write a GeoJSON point layer (default: output/flickr.geojson)
-- `--output` path to write the raw JSON (default: output/flickr.json)
-- API key sources (priority): env `FLICKR_API_KEY`, then `secrets.json` (`flickr_api_key`).
+- `--place-details` include Flickr place metadata
+- `--geojson` path for GeoJSON (default: output/flickr_<ts>.geojson)
+- `--output` path for raw JSON (default: output/flickr_<ts>.json)
+Key sources: env `FLICKR_API_KEY` → `secrets.json` (`flickr_api_key`).
 
-## Wikimedia Commons
+## Wikimedia Commons (`wikimedia_commons_bbox.py`)
+How it works: tiles the bbox to respect Commons limits, follows continuations, retries busy/backoff, normalizes pages, outputs JSON + GeoJSON.
 
+Run (default Lucerne bbox):
 ```
-# Plug-and-play: default bbox matches the Flickr script (Lucerne area, slightly reduced), polite User-Agent set:
 python wikimedia_commons_bbox.py
-# Default pulls everything in the bbox (use --limit N only if you want to cap it).
-# Writes: output/commons_<timestamp>.json and output/commons_<timestamp>.geojson (override with --output/--geojson)
-# You can start with smaller tiles via --max-tile-deg (default 0.04) if areas are very dense.
-
-# Override bbox if needed:
-python wikimedia_commons_bbox.py --bbox "-122.45,37.70,-122.35,37.80" --limit 100
 ```
+Common flags:
+- `--bbox` min_lon,min_lat,max_lon,max_lat (default Lucerne)
+- `--limit` cap items (`0` = no cap, default 0)
+- `--max-tile-deg` starting tile size (default 0.04 deg)
+- `--user-agent` custom UA (Commons prefers descriptive UA)
+- `--geojson` path (default: output/commons_<ts>.geojson)
+- `--output` path (default: output/commons_<ts>.json)
+No credentials required.
 
-Flags:
-- `--bbox` min_lon,min_lat,max_lon,max_lat (default: matches Flickr bbox around Lucerne, slightly reduced)
-- `--limit` max files to fetch (`0` = no limit, default 0 to fetch all)
-- `--max-tile-deg` starting tile size in degrees (default 0.04; lower to avoid 500-result caps in dense areas)
-- `--user-agent` optional custom User-Agent header (Wikimedia prefers a descriptive one)
-- The script auto-tiles large bboxes to avoid Commons "Bounding box is too big" errors, recurses on big tiles, follows API continuations per tile, and prints tile progress.
-- `--geojson` path to write a GeoJSON point layer (default: output/commons.geojson)
-- `--output` path to write the raw JSON (default: output/commons.json)
+## Foursquare OS Places via DuckDB/Iceberg (`foursquare_places_bbox.py`)
+How it works: connects to the OS Places Iceberg catalog via DuckDB, filters by bbox, writes CSV.
 
-## Foursquare Places (Places API v3)
-
-1) Grab a free Places API key from https://location.foursquare.com/developer/ (FOURSQUARE_API_KEY).  
-2) Run:
+Run (default Lucerne bbox):
 ```
-export FOURSQUARE_API_KEY=YOUR_KEY
-python foursquare_places_bbox.py --bbox "-122.45,37.70,-122.35,37.80" --radius-m 400 --limit-per-call 50 --query cafe
-# Writes: output/foursquare_<timestamp>.json and output/foursquare_<timestamp>.geojson
-```
-
-Flags:
-- `--bbox` min_lon,min_lat,max_lon,max_lat (default: Lucerne bbox used by other scripts)
-- `--radius-m` search radius per grid point (default 400 m; smaller radius reduces risk of truncation)
-- `--grid-step-m` spacing between grid points (default radius * 1.6)
-- `--limit-per-call` max results per API call (Foursquare cap: 50)
-- `--query` optional free-text filter; `--categories` accepts comma-separated category IDs
-- `--max-results` overall cap (0 = no cap)
-- `--fields` fields passed to the API (default includes geocodes/location for GeoJSON)
-- API key sources (priority): `--api-key`, env `FOURSQUARE_API_KEY`, then `secrets.json` (`foursquare_api_key`).
-
-Notes:
-- Foursquare search returns up to `limit` results per call. If a tile is dense and returns the full limit, the script reports it as possibly truncated; shrink `--radius-m` or `--grid-step-m` and rerun for denser coverage.
-- The “Places Premium (Sample)” dataset linked on their site usually requires filling out their form; this script targets the self-serve Places API which is available on the free tier.
-
-## Foursquare OS Places dataset (Iceberg via DuckDB)
-
-```
+export FSQ_ACCESS_TOKEN=YOUR_TOKEN   # or set in secrets.json
 python foursquare_places_bbox.py
-# Uses the shared (slightly reduced) Lucerne bbox and writes output/os_places_<timestamp>.csv
 ```
-- Token sources (priority): env `FSQ_ACCESS_TOKEN`, then `secrets.json` (`fsq_access_token`).
-- Requires DuckDB + Iceberg/httpfs extensions (auto-installed/loaded by the script).
+Notes:
+- Bbox is fixed in the script (Lucerne); adjust `BBOX` constant if needed.
+- Requires DuckDB extensions httpfs + iceberg (auto-installed/loaded).
+Token sources: env `FSQ_ACCESS_TOKEN` → `secrets.json` (`fsq_access_token`).
+
+## Google Places Nearby Search v1 (`google_places_api.py`)
+How it works:
+- Default mode: grid over bbox (Lucerne) with circle queries.
+- Grid spacing: `grid_step_m` (default radius * 1.4); converts to degrees and lays a rectangular lattice of centers.
+- Each grid point: Nearby Search with `radius_m`, paging up to `--pages` (20 results/page cap).
+- Deduplication: by `place_id` (fallback name+coords), keeping the highest `user_rating_count` then `rating`.
+- Sorting: by popularity (user_rating_count, then rating). Optional `--top-n` to keep only the top unique places.
+- Outputs CSV with `place_id,name,lat,lng,rating,user_rating_count,address`.
+
+Run with defaults (grid over Lucerne, churches, radius 1200 m):
+```
+export GOOGLE_PLACES_API_KEY=YOUR_KEY   # or set in secrets.json
+python google_places_api.py
+```
+Examples:
+- Grid (default bbox): `python google_places_api.py --pages 3 --top-n 20`
+- Single point: `python google_places_api.py --no-bbox --lat 47.0505 --lng 8.30635 --radius-m 1200 --pages 2`
+
+Key flags:
+- `--bbox` min_lon,min_lat,max_lon,max_lat (default Lucerne grid); `--no-bbox` to use a single point with `--lat/--lng`
+- `--radius-m` search radius (<= 50000); default 1200
+- `--grid-step-m` grid spacing (default radius * 1.4) when using bbox
+- `--type` place type (includedTypes), default `church`
+- `--max-results` per page (1–20), `--pages` per grid point (API typically tops at ~60 per point)
+- `--rank` POPULARITY|DISTANCE
+- `--top-n` keep only top N unique places after dedupe (0 = keep all)
+- `--sleep-s` pause between grid calls
+- `--output` custom CSV path (default: output/google_places_<mode>_<ts>.csv)
+Key sources: `--api-key` → env `GOOGLE_PLACES_API_KEY` → `secrets.json` (`google_places_api_key`).
+Windows/PowerShell: quote the path due to spaces, e.g. `python "API extraction/google_places_api.py"`.
+
+## Outputs
+All outputs land in `API extraction/output/` (created automatically). Filenames include timestamps to avoid clobbering.
+
+## Troubleshooting
+- Missing keys: ensure `secrets.json` matches the schema or set env vars.
+- Google paging stuck at 20: Places caps 20 per page; increase `--pages` and ensure `radius-m`/`grid-step-m` cover the area; dense overlap still dedupes to unique places.
+- Commons “too big” errors: lower `--max-tile-deg`.
+- Foursquare OS Places: ensure DuckDB can install/load extensions (internet access required).
